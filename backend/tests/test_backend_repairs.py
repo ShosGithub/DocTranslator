@@ -7,6 +7,7 @@ import unittest
 import uuid
 import zipfile
 from io import BytesIO
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -216,6 +217,105 @@ class BackendRepairTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 401)
 
+    def test_jwt_errors_return_401_in_production_mode(self):
+        """Flask-RESTful bypasses app-level error handlers. In production mode
+        (no exception propagation), JWT auth failures must be mapped to 401 by
+        the Api subclass instead of surfacing as 500."""
+        import jwt
+
+        class ProductionLikeConfig(TestingConfig):
+            TESTING = False
+            DEBUG = False
+
+        app = create_app(ProductionLikeConfig)
+        app.config['PROPAGATE_EXCEPTIONS'] = False
+        run_migrations(app, seed=True)
+        client = app.test_client()
+
+        secret = app.config['JWT_SECRET_KEY']
+        now = datetime.now(timezone.utc)
+
+        def encode(**claims):
+            payload = {'sub': '1', 'exp': now + timedelta(hours=1)}
+            payload.update(claims)
+            return jwt.encode(payload, secret, algorithm='HS256')
+
+        auth_failure_cases = (
+            ('missing token', {}),
+            ('malformed token', {'token': 'not-a-jwt'}),
+            ('expired token', {'token': encode(role='admin', exp=now - timedelta(hours=1))}),
+            ('roleless token', {'token': encode()}),
+            ('token missing sub claim', {'token': jwt.encode(
+                {'role': 'admin', 'exp': now + timedelta(hours=1)}, secret, algorithm='HS256'
+            )}),
+        )
+        # admin 路由的鉴权错误由 admin_required + Api 子类共同保证
+        for label, headers in auth_failure_cases:
+            response = client.get('/api/admin/translate/download/1', headers=headers)
+            self.assertEqual(response.status_code, 401, f'{label} should return 401')
+            self.assertEqual(response.get_json().get('code'), 401)
+
+        # authenticated but not an admin -> 403
+        response = client.get(
+            '/api/admin/translate/download/1', headers={'token': encode(role='user')}
+        )
+        self.assertEqual(response.status_code, 403)
+
+        # admin token, but the record does not exist -> 404 (not 500)
+        response = client.get(
+            '/api/admin/translate/download/999999', headers={'token': encode(role='admin')}
+        )
+        self.assertEqual(response.status_code, 404)
+
+        # 普通用户路由（裸 @jwt_required()）的鉴权错误必须经由自定义 Api 子类
+        # 返回 401，而不是 Flask-RESTful 默认的 500
+        for label, headers in auth_failure_cases:
+            response = client.get('/api/translates', headers=headers)
+            self.assertEqual(response.status_code, 401, f'{label} should return 401 on user route')
+            self.assertEqual(response.get_json().get('code'), 401)
+
+        response = client.get(
+            '/api/translate/download/999999',
+            headers={'token': encode(role='user')},
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_admin_single_download_returns_file_with_name(self):
+        import jwt
+
+        now = datetime.now(timezone.utc)
+        token = jwt.encode(
+            {'sub': '1', 'role': 'admin', 'exp': now + timedelta(hours=1)},
+            self.app.config['JWT_SECRET_KEY'],
+            algorithm='HS256',
+        )
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            path = Path(temp_dir) / 'report.docx'
+            path.write_bytes(b'translated-result')
+            with self.app.app_context():
+                record = Translate(
+                    origin_filename='report.docx',
+                    origin_filepath=str(path),
+                    target_filepath=str(path),
+                    status='done',
+                )
+                db.session.add(record)
+                db.session.commit()
+                record_id = record.id
+
+            response = self.client.get(
+                f'/api/admin/translate/download/{record_id}', headers={'token': token}
+            )
+            self.assertEqual(response.status_code, 200)
+            disposition = response.headers.get('Content-Disposition', '')
+            self.assertIn('attachment', disposition)
+            self.assertIn('report.docx', disposition)
+            self.assertEqual(response.data, b'translated-result')
+            response.close()
+            with self.app.app_context():
+                db.session.delete(db.session.get(Translate, record_id))
+                db.session.commit()
+
     def test_user_cannot_create_admin_mcp_key(self):
         response = self.client.post(
             '/api/mcp/key',
@@ -276,6 +376,9 @@ class BackendRepairTests(unittest.TestCase):
             self.assertEqual(allowed.status_code, 200)
             allowed.get_data()
             allowed.close()
+            with self.app.app_context():
+                db.session.delete(db.session.get(Translate, record_id))
+                db.session.commit()
 
     def test_batch_download_preserves_display_filenames(self):
         with tempfile.TemporaryDirectory() as temp_dir:

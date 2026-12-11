@@ -9,6 +9,8 @@ CORS(app, resources={
         "origins": "*",
         "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         "allow_headers": "*",
+        # 下载接口需要浏览器读取 Content-Disposition 获取文件名
+        "expose_headers": ["Content-Disposition", "Content-Type"],
     }
 })
 

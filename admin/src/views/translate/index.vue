@@ -6,6 +6,7 @@ import { type GetTranslateData } from "@/api/translate/types/translate"
 import { type FormInstance, ElMessage, ElMessageBox } from "element-plus"
 import { Search, Refresh, Download, Delete } from "@element-plus/icons-vue"
 import { usePagination } from "@/hooks/usePagination"
+import { useUserStoreHook } from "@/store/modules/user"
 const BASE_URL = import.meta.env.VITE_BASE_API
 defineOptions({
   // 命名当前组件
@@ -72,27 +73,116 @@ const handleMoreDownload = () => {
     },
     body: JSON.stringify({ ids })
   })
-    .then((response) => {
+    .then(async (response) => {
+      if (response.status === 401) {
+        ElMessage.error("登录已过期，请重新登录")
+        useUserStoreHook().logout()
+        location.reload()
+        return
+      }
       if (!response.ok) {
         throw new Error("Network response was not ok")
       }
       return response.blob()
     })
     .then((blob) => {
+      if (!blob) {
+        return
+      }
       const currentDate = new Date().toISOString().split("T")[0] // 获取当前日期，格式为 YYYY-MM-DD
-      const filename = `downloads_${currentDate}.zip`
-      const url = window.URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = filename
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      window.URL.revokeObjectURL(url)
+      saveBlob(blob, `downloads_${currentDate}.zip`)
     })
     .catch((error) => {
-      console.log(error)
+      console.error(error)
       ElMessage.error("下载失败，请稍后重试")
+    })
+}
+//#endregion
+
+//#region 下载公共逻辑
+const downloadingIds = new Set<number>()
+
+// 统一 blob 保存逻辑，单条与批量下载共用
+const saveBlob = (blob: Blob, filename: string) => {
+  const objectUrl = window.URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = objectUrl
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  // 延迟释放，部分浏览器需要等待下载真正开始后才能释放
+  setTimeout(() => window.URL.revokeObjectURL(objectUrl), 100)
+}
+
+// 解析 Content-Disposition 中的文件名，优先 RFC 5987（filename*），其次普通 filename
+const parseDownloadFilename = (disposition: string, fallback: string) => {
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
+  if (utf8Match) {
+    try {
+      return decodeURIComponent(utf8Match[1])
+    } catch {
+      return utf8Match[1]
+    }
+  }
+  const plainMatch = /filename=(?:"([^"]+)"|([^;]+))/i.exec(disposition)
+  if (plainMatch) {
+    const name = (plainMatch[1] || plainMatch[2] || "").trim()
+    if (name) {
+      return name
+    }
+  }
+  return fallback
+}
+//#endregion
+
+//#region 单条下载
+const handleDownload = (row: GetTranslateData) => {
+  if (downloadingIds.has(row.id)) {
+    return
+  }
+  downloadingIds.add(row.id)
+
+  const url = `${BASE_URL}/api/admin/translate/download/${row.id}`
+  const token = getToken()
+  fetch(url, {
+    method: "GET",
+    headers: {
+      token: token
+    }
+  })
+    .then(async (response) => {
+      if (response.status === 401) {
+        ElMessage.error("登录已过期，请重新登录")
+        useUserStoreHook().logout()
+        location.reload()
+        return
+      }
+      if (response.status === 403) {
+        ElMessage.error("当前账号无权下载该文档")
+        return
+      }
+      if (response.status === 404) {
+        ElMessage.error("文件不存在或已被删除")
+        return
+      }
+      if (!response.ok) {
+        throw new Error(`Download failed with status ${response.status}`)
+      }
+      // 后端 send_result_file 使用 as_attachment + download_name；跨域开发环境
+      // 读不到 Content-Disposition 时回退到 origin_filename（带扩展名）
+      const filename = parseDownloadFilename(
+        response.headers.get("Content-Disposition") || "",
+        row.origin_filename || `translate_${row.id}`
+      ).replace(/[<>:"/\\|?*]/g, "_")
+      saveBlob(await response.blob(), filename)
+    })
+    .catch((error) => {
+      console.error(error)
+      ElMessage.error("下载失败，请稍后重试")
+    })
+    .finally(() => {
+      downloadingIds.delete(row.id)
     })
 }
 //#endregion
@@ -175,7 +265,7 @@ watch([() => paginationData.currentPage, () => paginationData.pageSize], getTabl
               <el-link
                 style="color: #409eff; margin-right: 12px"
                 v-if="scope.row.target_filepath"
-                :href="BASE_URL + '/api/admin/translate/download/' + scope.row.id"
+                @click="handleDownload(scope.row)"
                 >下载</el-link
               >
               <el-button type="danger" text size="small" @click="handleDelete(scope.row)">删除</el-button>

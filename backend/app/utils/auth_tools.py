@@ -45,7 +45,11 @@ def verify_legacy_password(stored_password, candidate):
 
 
 def admin_required(fn):
-    """Require a valid JWT explicitly issued for an administrator."""
+    """Require a valid JWT explicitly issued for an administrator.
+
+    JWT 鉴权异常（缺失/过期/无效 token）由 app.extensions.Api 子类统一
+    转换为 401，这里只需检查角色。
+    """
     @wraps(fn)
     @jwt_required()
     def wrapper(*args, **kwargs):
